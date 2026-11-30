@@ -61,7 +61,9 @@ python3 taskmanager.py
 
 Auf Debian/Ubuntu wird zusätzlich `libxcb-cursor0` benötigt, auf Arch/Fedora `xcb-util-cursor`.
 
-GitHub Actions baut das AppImage automatisch bei jedem Push. Ein neues Release entsteht, sobald ein Tag gepusht wird:
+GitHub Actions baut und testet das AppImage automatisch bei jedem Push (zu finden unter *Actions* → Lauf → *Artifacts*).
+
+**Neues Release:** Versionsnummer in der Datei `VERSION` erhöhen (z. B. auf `1.0.1`) und auf `main` pushen – Tag `v1.0.1` und Release mit AppImage werden automatisch angelegt. Alternativ geht auch ein Tag:
 
 ```bash
 git tag v1.0.1

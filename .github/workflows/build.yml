@@ -32,9 +32,7 @@ jobs:
         run: python -m py_compile taskmanager.py
 
       - name: AppImage bauen
-        env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        run: ./build-appimage.sh
+        run: VERSION="$(tr -d '[:space:]' < VERSION)" ./build-appimage.sh
 
       - name: Starttest (ohne Bildschirm)
         run: |
@@ -50,9 +48,27 @@ jobs:
           name: Pulse-Taskmanager-x86_64.AppImage
           path: dist/Pulse-Taskmanager-x86_64.AppImage
 
+      # Release: entweder per Tag (v1.2.3) oder automatisch, wenn auf main eine neue Nummer in VERSION steht
+      - name: Release-Version bestimmen
+        id: rel
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" = "main" ]; then
+            tag="v$(tr -d '[:space:]' < VERSION)"
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+              echo "Release $tag existiert bereits – kein neues Release."
+            else
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
       - name: Release veröffentlichen
-        if: github.ref_type == 'tag'
+        if: steps.rel.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: Pulse ${{ steps.rel.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: dist/Pulse-Taskmanager-x86_64.AppImage
           generate_release_notes: true
