@@ -1,0 +1,58 @@
+name: AppImage bauen
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Ubuntu 22.04 (glibc 2.35): das AppImage läuft damit auch auf älteren Distributionen
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Systembibliotheken für Qt installieren
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libegl1 libgl1
+
+      - name: Syntax prüfen
+        run: python -m py_compile taskmanager.py
+
+      - name: AppImage bauen
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: ./build-appimage.sh
+
+      - name: Starttest (ohne Bildschirm)
+        run: |
+          set +e
+          QT_QPA_PLATFORM=offscreen timeout 10 ./dist/Pulse-Taskmanager-x86_64.AppImage --appimage-extract-and-run
+          code=$?
+          if [ "$code" -ne 124 ]; then echo "AppImage ist beim Start abgestürzt (Exit $code)"; exit 1; fi
+          echo "AppImage startet fehlerfrei"
+
+      - name: Als Build-Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pulse-Taskmanager-x86_64.AppImage
+          path: dist/Pulse-Taskmanager-x86_64.AppImage
+
+      - name: Release veröffentlichen
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Pulse-Taskmanager-x86_64.AppImage
+          generate_release_notes: true

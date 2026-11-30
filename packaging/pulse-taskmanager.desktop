@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pulse Task-Manager
+GenericName=Task-Manager
+Comment=Prozesse, Leistung, Dienste und Autostart überwachen
+Exec=pulse
+Icon=pulse-taskmanager
+Categories=System;Monitor;
+Terminal=false
+StartupWMClass=pulse
