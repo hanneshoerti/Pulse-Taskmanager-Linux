@@ -15,7 +15,7 @@ Ein grafischer Task-Manager für Linux im Stil des Windows Task-Managers: dunkle
 
 **Leistung**
 - Live-Graphen über 60 Sekunden für CPU (gesamt oder pro Kern), Arbeitsspeicher, jeden Datenträger, jede Netzwerkkarte und die GPU (NVIDIA über `nvidia-smi`, AMD über sysfs)
-- Kennzahlen wie Takt, Temperatur, Systemlast, Betriebszeit, Swap, Lese-/Schreibrate, Belegung der Partitionen, IP- und MAC-Adresse
+- CPU-Temperatur direkt in der Übersicht, dazu Kennzahlen wie Takt, Systemlast, Betriebszeit, Swap, Lese-/Schreibrate, Belegung der Partitionen, IP- und MAC-Adresse
 
 - Neu angesteckte Datenträger (z. B. USB-Sticks) und Netzwerkkarten erscheinen automatisch, abgezogene verschwinden – ohne Neustart
 

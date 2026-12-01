@@ -162,6 +162,27 @@ def cpu_model():
     return os.uname().machine
 
 
+def cpu_temperature():
+    """CPU-Temperatur in °C oder None. Bevorzugt den Paket-/Die-Sensor statt eines einzelnen Kerns."""
+    try:
+        temps = psutil.sensors_temperatures()
+    except Exception:
+        return None
+    prefer = {"coretemp": ("package id 0", "physical id 0"), "k10temp": ("tdie", "tctl"),
+              "zenpower": ("tdie", "tctl"), "cpu_thermal": (), "cpu-thermal": (), "soc_thermal": (),
+              "acpitz": ()}
+    for key, labels in prefer.items():
+        sensors = [s for s in temps.get(key, []) if s.current and 0 < s.current < 150]
+        if not sensors:
+            continue
+        for want in labels:
+            for s in sensors:
+                if s.label.lower().startswith(want):
+                    return s.current
+        return sensors[0].current
+    return None
+
+
 STATUS_DE = {"running": "Wird ausgeführt", "sleeping": "Ruhend", "idle": "Leerlauf", "stopped": "Angehalten",
              "zombie": "Zombie", "disk-sleep": "Wartet auf E/A", "tracing-stop": "Debugging", "dead": "Beendet",
              "parked": "Geparkt", "waking": "Wacht auf"}
@@ -531,21 +552,15 @@ class CpuPanel(Panel):
                 freq = "%s GHz" % de(f.current / 1000, 2)
         except Exception:
             pass
-        self.card.sub.setText("%s  %s" % (fmt_pct(total), freq))
+        temp = cpu_temperature()
+        ctx["cpu_temp"] = temp
+        sub = "%s  %s" % (fmt_pct(total), freq)
+        self.card.sub.setText(sub + ("  (%d °C)" % temp if temp else ""))
         self.set("util", fmt_pct(total))
         self.set("freq", freq or "–")
         self.set("procs", ctx["nprocs"])
         self.set("threads", ctx["nthreads"])
         self.set("uptime", fmt_uptime(time.time() - psutil.boot_time()))
-        temp = None
-        try:
-            temps = psutil.sensors_temperatures()
-            for key in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
-                if temps.get(key):
-                    temp = temps[key][0].current
-                    break
-        except Exception:
-            pass
         self.set("temp", "%d °C" % temp if temp else "–")
         try:
             self.set("load", "  ".join(de(x, 2) for x in os.getloadavg()))
@@ -1592,7 +1607,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.tray_active():
             return
         self.tray.setIcon(make_tray_icon(self.cpu_hist))
-        tip = "Pulse  ·  CPU %s  ·  RAM %s" % (fmt_pct(ctx["cpu"]), fmt_pct(ctx["mem"]))
+        tip = "Pulse  ·  CPU %s" % fmt_pct(ctx["cpu"])
+        if ctx.get("cpu_temp"):
+            tip += " (%d °C)" % ctx["cpu_temp"]
+        tip += "  ·  RAM %s" % fmt_pct(ctx["mem"])
         if ctx.get("gpus"):
             tip += "  ·  GPU %s" % fmt_pct(ctx["gpus"][0]["util"])
         self.tray.setToolTip(tip)
