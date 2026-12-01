@@ -24,10 +24,10 @@ try:
 except ImportError:
     sys.exit("Das Modul 'psutil' fehlt.  Installieren mit:  pip install psutil")
 try:
-    from PyQt6 import QtCore, QtGui, QtWidgets
+    from PyQt6 import QtCore, QtGui, QtNetwork, QtWidgets
 except ImportError:
     try:
-        from PySide6 import QtCore, QtGui, QtWidgets
+        from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
     except ImportError:
         sys.exit("Qt fehlt.  Installieren mit:  pip install PyQt6")
 
@@ -63,6 +63,8 @@ QWidget#nav { background:#101216; }
 QWidget#nav QPushButton { text-align:left; padding:10px 14px; border:none; border-left:3px solid transparent;
     border-radius:6px; color:@DIM@; background:transparent; font-size:14px; }
 QWidget#nav QPushButton:hover { background:@PANEL@; color:@TEXT@; }
+QWidget#nav QCheckBox { background:transparent; color:@DIM@; }
+QWidget#nav QCheckBox:hover { color:@TEXT@; }
 QWidget#nav QPushButton:checked { background:@PANEL2@; color:@TEXT@; border-left:3px solid @ACCENT@; }
 QLineEdit, QComboBox { background:@PANEL2@; border:1px solid @BORDER@; border-radius:6px; padding:6px 10px; }
 QLineEdit:focus, QComboBox:focus { border-color:@ACCENT@; }
@@ -214,6 +216,7 @@ class Worker(threading.Thread):
         self._stop = threading.Event()
         self._io_prev, self._t_prev = {}, time.monotonic()
         self.ncpu = psutil.cpu_count() or 1
+        self.procs_enabled = True  # aus, solange das Fenster im Tray versteckt ist (spart CPU)
 
     def stop(self):
         self._stop.set()
@@ -222,11 +225,13 @@ class Worker(threading.Thread):
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
-                rows = self.collect()
+                rows = self.collect() if self.procs_enabled else None
                 gpus = gpu_sample()
                 with self.lock:
-                    self.latest, self.gpus = rows, gpus
-                    self.seq += 1
+                    self.gpus = gpus
+                    if rows is not None:
+                        self.latest = rows
+                        self.seq += 1
             except Exception as exc:  # Sammler darf nie sterben
                 print("Sammler-Fehler:", exc, file=sys.stderr)
             self._stop.wait(max(0.2, self.interval - (time.monotonic() - t0)))
@@ -593,33 +598,55 @@ def partitions_of(disk):
     return found
 
 
+def list_disks():
+    """Aktuell vorhandene physische Datentraeger (ohne Partitionen, Loop-Geraete, leere Kartenleser)."""
+    try:
+        io = psutil.disk_io_counters(perdisk=True) or {}
+    except Exception:
+        io = {}
+    found = []
+    for name in io:
+        if not os.path.exists("/sys/block/" + name) or name.startswith(("loop", "ram", "zram", "dm-", "sr", "fd")):
+            continue
+        if read_file("/sys/block/%s/size" % name, "0") in ("", "0"):
+            continue
+        found.append(name)
+    return sorted(found)
+
+
+def list_nics():
+    stats = psutil.net_if_stats()
+    nics = [n for n, s in stats.items() if s.isup and n != "lo" and not n.startswith("veth")]
+    return sorted(nics or [n for n in stats if n != "lo"])
+
+
+def disk_kind(name):
+    sysdir = os.path.realpath("/sys/block/" + name)
+    if "/usb" in sysdir or read_file("/sys/block/%s/removable" % name) == "1":
+        return "USB"
+    if name.startswith("nvme"):
+        return "SSD (NVMe)"
+    return "HDD" if read_file("/sys/block/%s/queue/rotational" % name) == "1" else "SSD"
+
+
 class DiskPanel(Panel):
     def __init__(self, name):
-        model = read_file("/sys/block/%s/device/model" % name) or name
+        sysb = "/sys/block/%s/device/" % name
+        parts = (read_file(sysb + "vendor"), read_file(sysb + "model"))
+        model = " ".join(x for x in parts if x and not x.lower().startswith("0x")) or name  # keine Hex-IDs
         super().__init__("Datenträger (%s)" % name, model, C_DISK)
         self.name = name
-        self.kind = "HDD" if read_file("/sys/block/%s/queue/rotational" % name) == "1" else "SSD"
+        self.kind = disk_kind(name)
         self.caption("Aktive Zeit")
         self.g_active = Graph([C_DISK])
         self.body.addWidget(self.g_active, 3)
         self.caption("Übertragungsrate  (— Lesen   - - Schreiben)")
         self.g_rate = Graph([C_DISK, "#c8f7d8"], fixed_max=None, fmt=fmt_rate, min_scale=100 * 1024)
         self.body.addWidget(self.g_rate, 2)
-        self.mounts = []
-        for mp in partitions_of(name)[:4]:
-            row = QtWidgets.QHBoxLayout()
-            lab = QtWidgets.QLabel(mp)
-            lab.setMinimumWidth(150)
-            bar = QtWidgets.QProgressBar()
-            bar.setTextVisible(False)
-            info = QtWidgets.QLabel("")
-            info.setObjectName("dim")
-            info.setMinimumWidth(210)
-            row.addWidget(lab)
-            row.addWidget(bar, 1)
-            row.addWidget(info)
-            self.body.addLayout(row)
-            self.mounts.append((mp, bar, info))
+        self.mount_box = QtWidgets.QVBoxLayout()
+        self.mount_box.setSpacing(4)
+        self.body.addLayout(self.mount_box)
+        self.mounts = {}  # Einhaengepunkt -> (Zeile, Balken, Info)
         self.add_stats(("active", "Aktive Zeit"), ("read", "Lesen"), ("write", "Schreiben"), ("cap", "Kapazität"),
                        ("kind", "Typ"), ("rtot", "Gelesen gesamt"), ("wtot", "Geschrieben gesamt"))
         try:
@@ -629,6 +656,42 @@ class DiskPanel(Panel):
         self.set("kind", self.kind)
         self.prev = None
         self.n = 0
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.update_mounts()
+
+    def update_mounts(self):
+        """Eingehaengte Partitionen aktualisieren - auch wenn ein Laufwerk erst spaeter eingehaengt wird."""
+        mps = partitions_of(self.name)[:4]
+        if mps != list(self.mounts):
+            for row, _, _ in self.mounts.values():
+                row.deleteLater()
+            self.mounts = {}
+            for mp in mps:
+                row = QtWidgets.QWidget()
+                h = QtWidgets.QHBoxLayout(row)
+                h.setContentsMargins(0, 0, 0, 0)
+                lab = QtWidgets.QLabel(mp)
+                lab.setMinimumWidth(150)
+                lab.setToolTip(mp)
+                bar = QtWidgets.QProgressBar()
+                bar.setTextVisible(False)
+                info = QtWidgets.QLabel("")
+                info.setObjectName("dim")
+                info.setMinimumWidth(210)
+                h.addWidget(lab)
+                h.addWidget(bar, 1)
+                h.addWidget(info)
+                self.mount_box.addWidget(row)
+                self.mounts[mp] = (row, bar, info)
+        for mp, (_, bar, info) in self.mounts.items():
+            try:
+                u = psutil.disk_usage(mp)
+                bar.setValue(int(u.percent))
+                info.setText("%s frei von %s (%s belegt)" % (fmt_bytes(u.free), fmt_bytes(u.total), fmt_pct(u.percent)))
+            except OSError:
+                pass
 
     def refresh(self, ctx):
         cur = ctx["disks"].get(self.name)
@@ -651,15 +714,8 @@ class DiskPanel(Panel):
         self.set("write", fmt_rate(wr))
         self.set("rtot", fmt_bytes(cur.read_bytes))
         self.set("wtot", fmt_bytes(cur.write_bytes))
-        if self.n % 10 == 0:
-            for mp, bar, info in self.mounts:
-                try:
-                    u = psutil.disk_usage(mp)
-                    bar.setValue(int(u.percent))
-                    info.setText("%s frei von %s (%s belegt)" % (fmt_bytes(u.free), fmt_bytes(u.total),
-                                                                  fmt_pct(u.percent)))
-                except OSError:
-                    pass
+        if self.n % 2 == 0 and self.isVisible():
+            self.update_mounts()
         self.n += 1
 
 
@@ -1016,27 +1072,57 @@ class PerformancePage(QtWidgets.QWidget):
         self.stack = QtWidgets.QStackedWidget()
         h.addWidget(self.stack, 1)
 
-        self.panels = [CpuPanel(), MemPanel()]
-        try:
-            disks = psutil.disk_io_counters(perdisk=True) or {}
-        except Exception:
-            disks = {}
-        for name in sorted(disks):
-            if os.path.exists("/sys/block/" + name) and not name.startswith(("loop", "ram", "zram", "dm-", "sr")):
-                self.panels.append(DiskPanel(name))
-        stats = psutil.net_if_stats()
-        nics = [n for n, s in stats.items() if s.isup and n != "lo" and not n.startswith("veth")]
-        for nic in sorted(nics or [n for n in stats if n != "lo"]):
-            self.panels.append(NetPanel(nic))
-        for i, g in enumerate(gpus):
-            self.panels.append(GpuPanel(i, g["name"]))
-        for p in self.panels:
-            p.card = DeviceCard(p.card_title, p.color, self.select)
-            p.card.panel = p
-            self.side_lay.addWidget(p.card)
-            self.stack.addWidget(p)
-        self.side_lay.addStretch()
-        self.select(self.panels[0].card)
+        # Reihenfolge: CPU, GPU(s), Arbeitsspeicher, Datentraeger, Netzwerk
+        self.fixed = [CpuPanel()] + [GpuPanel(i, g["name"]) for i, g in enumerate(gpus)] + [MemPanel()]
+        self.disks, self.nets = {}, {}
+        for p in self.fixed:
+            self._attach(p)
+        self.last_scan = 0.0
+        self.sync_devices()
+        self.select(self.fixed[0].card)
+
+    @property
+    def panels(self):
+        return self.fixed + [self.disks[k] for k in sorted(self.disks)] + [self.nets[k] for k in sorted(self.nets)]
+
+    def _attach(self, p):
+        p.card = DeviceCard(p.card_title, p.color, self.select)
+        p.card.panel = p
+        self.stack.addWidget(p)
+
+    def _sync(self, current, wanted, factory):
+        changed = False
+        for key in [k for k in current if k not in wanted]:
+            p = current.pop(key)
+            if self.stack.currentWidget() is p:
+                self.select(self.fixed[0].card)
+            self.stack.removeWidget(p)
+            p.card.deleteLater()
+            p.deleteLater()
+            changed = True
+        for key in wanted:
+            if key not in current:
+                try:
+                    p = factory(key)
+                except Exception as exc:
+                    print("Gerät %s nicht lesbar: %s" % (key, exc), file=sys.stderr)
+                    continue
+                self._attach(p)
+                current[key] = p
+                changed = True
+        return changed
+
+    def sync_devices(self):
+        """Neu angesteckte bzw. entfernte Datentraeger und Netzwerkkarten erkennen."""
+        self.last_scan = time.monotonic()
+        changed = self._sync(self.disks, list_disks(), DiskPanel)
+        changed |= self._sync(self.nets, list_nics(), NetPanel)
+        if changed or self.side_lay.count() == 0:
+            while self.side_lay.count():
+                self.side_lay.takeAt(0)
+            for p in self.panels:
+                self.side_lay.addWidget(p.card)
+            self.side_lay.addStretch()
 
     def select(self, card):
         for p in self.panels:
@@ -1044,6 +1130,8 @@ class PerformancePage(QtWidgets.QWidget):
         self.stack.setCurrentWidget(card.panel)
 
     def refresh(self, ctx):
+        if time.monotonic() - self.last_scan >= 2:
+            self.sync_devices()
         try:
             ctx["disks"] = psutil.disk_io_counters(perdisk=True) or {}
         except Exception:
@@ -1211,10 +1299,104 @@ class AutostartPage(QtWidgets.QWidget):
         self.load()
 
 
+# --------------------------------------------------------------------------- Systemintegration
+APP_ID = "pulse-taskmanager"
+_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+_DATA = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+AUTOSTART_FILE = os.path.join(_CONFIG, "autostart", APP_ID + ".desktop")
+MENU_FILE = os.path.join(_DATA, "applications", APP_ID + ".desktop")
+ICON_FILE = os.path.join(_DATA, "icons", "hicolor", "256x256", "apps", APP_ID + ".png")
+
+
+def launch_command():
+    """Befehl, mit dem sich Pulse selbst wieder starten laesst (AppImage, Bundle oder Skript)."""
+    if os.environ.get("APPIMAGE"):
+        return [os.environ["APPIMAGE"]]
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, os.path.abspath(__file__)]
+
+
+def desktop_exec(args):
+    out = []
+    for a in args:
+        if a and all(c.isalnum() or c in "@%+=:,./-_" for c in a):
+            out.append(a)
+        else:
+            esc = a.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$")
+            out.append('"%s"' % esc.replace("\\", "\\\\"))
+    return " ".join(out)
+
+
+def write_desktop_file(path, extra_args, autostart):
+    os.makedirs(os.path.dirname(ICON_FILE), exist_ok=True)
+    make_icon(256).save(ICON_FILE, "PNG")
+    lines = ["[Desktop Entry]", "Type=Application", "Name=Pulse Task-Manager", "GenericName=Task-Manager",
+             "Comment=Prozesse, Leistung, Dienste und Autostart überwachen",
+             "Exec=" + desktop_exec(launch_command() + extra_args), "Icon=" + ICON_FILE,
+             "Categories=System;Monitor;", "Keywords=task;process;prozess;monitor;cpu;ram;",
+             "Terminal=false", "StartupWMClass=pulse"]
+    if autostart:
+        lines += ["X-GNOME-Autostart-enabled=true", "X-KDE-autostart-after=panel"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+
+
+def desktop_enabled(path):
+    if not os.path.exists(path):
+        return False
+    e = parse_desktop(path)
+    return e.get("Hidden", "").lower() != "true" and e.get("X-GNOME-Autostart-enabled", "").lower() != "false"
+
+
+def make_tray_icon(history, size=64):
+    """Tray-Symbol mit kleinem Live-Verlauf der CPU-Auslastung."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    cur = history[-1] if history else 0
+    color = QtGui.QColor(ACCENT if cur < 60 else C_NET if cur < 85 else "#ff5c5c")
+    r = QtCore.QRectF(3, 3, size - 6, size - 6)
+    frame = QtGui.QPainterPath()
+    frame.addRoundedRect(r, size * 0.18, size * 0.18)
+    p.fillPath(frame, QtGui.QColor("#1b1e25"))
+    p.setClipPath(frame)
+    vals = list(history)[-16:] or [0]
+    vals = [vals[0]] * (16 - len(vals)) + vals
+    # Grundlinie bei 18 %, damit das Symbol auch im Leerlauf gut erkennbar ist
+    pts = [QtCore.QPointF(r.left() + r.width() * i / 15,
+                          r.bottom() - r.height() * (0.18 + 0.72 * min(v, 100) / 100)) for i, v in enumerate(vals)]
+    area = QtGui.QPainterPath(pts[0])
+    for pt in pts[1:]:
+        area.lineTo(pt)
+    line = QtGui.QPainterPath(area)
+    area.lineTo(r.bottomRight())
+    area.lineTo(r.bottomLeft())
+    fill = QtGui.QColor(color)
+    fill.setAlpha(130)
+    p.fillPath(area, fill)
+    pen = QtGui.QPen(color, size / 12)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPath(line)
+    p.setClipping(False)
+    p.setPen(QtGui.QPen(color, size / 20))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(frame)
+    p.end()
+    return QtGui.QIcon(pm)
+
+
 # --------------------------------------------------------------------------- Hauptfenster
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
+        self.settings = QtCore.QSettings("Pulse", "pulse")
+        self.cpu_hist = deque(maxlen=16)
+        self.quitting = False
         self.setWindowTitle("Pulse – Task-Manager")
         self.resize(1240, 780)
         self.worker = Worker()
@@ -1255,6 +1437,18 @@ class MainWindow(QtWidgets.QMainWindow):
             nl.addWidget(b)
             self.stack.addWidget(page)
         nl.addStretch()
+        lab = QtWidgets.QLabel("System")
+        lab.setObjectName("dim")
+        nl.addWidget(lab)
+        self.cb_tray = QtWidgets.QCheckBox("Symbol im Tray")
+        self.cb_tray.setToolTip("Pulse läuft beim Schließen im Infobereich weiter und ist per Klick sofort da.")
+        self.cb_auto = QtWidgets.QCheckBox("Bei Anmeldung starten")
+        self.cb_auto.setToolTip("Startet Pulse beim Anmelden unsichtbar im Tray.")
+        self.cb_menu = QtWidgets.QCheckBox("Im Anwendungsmenü")
+        self.cb_menu.setToolTip("Legt einen Eintrag im Startmenü/Anwendungsmenü an.")
+        for cb in (self.cb_tray, self.cb_auto, self.cb_menu):
+            nl.addWidget(cb)
+        nl.addSpacing(10)
         lab = QtWidgets.QLabel("Aktualisierung")
         lab.setObjectName("dim")
         nl.addWidget(lab)
@@ -1275,8 +1469,133 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
-        self.show_page(0)
+        self.show_page(1)  # Start immer mit "Leistung"
         QtCore.QTimer.singleShot(250, self.tick)
+        self.setup_integration()
+
+    # ---------------------------------------------------------------- Tray & Systemintegration
+    def setup_integration(self):
+        self.tray = None
+        if QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QtWidgets.QSystemTrayIcon(make_tray_icon([0]), self)
+            self.tray.setToolTip("Pulse Task-Manager")
+            menu = QtWidgets.QMenu()
+            menu.addAction("Pulse öffnen", self.show_window)
+            menu.addAction("Leistung", lambda: self.show_window(1))
+            menu.addAction("Prozesse", lambda: self.show_window(0))
+            menu.addSeparator()
+            self.act_auto = menu.addAction("Bei Anmeldung starten")
+            self.act_auto.setCheckable(True)
+            self.act_auto.toggled.connect(self.set_autostart)
+            menu.addSeparator()
+            menu.addAction("Beenden", self.quit_app)
+            self.tray_menu = menu
+            self.tray.setContextMenu(menu)
+            self.tray.activated.connect(self.tray_clicked)
+        else:
+            self.act_auto = None
+            self.cb_tray.setEnabled(False)
+            self.cb_tray.setToolTip("Kein Infobereich gefunden (unter GNOME z. B. die Erweiterung "
+                                    "„AppIndicator“ installieren).")
+        self.cb_tray.setChecked(bool(self.tray) and self.settings.value("tray", True, type=bool))
+        self.cb_auto.setChecked(desktop_enabled(AUTOSTART_FILE))
+        self.cb_menu.setChecked(os.path.exists(MENU_FILE))
+        self.cb_tray.toggled.connect(self.set_tray)
+        self.cb_auto.toggled.connect(self.set_autostart)
+        self.cb_menu.toggled.connect(self.set_menu_entry)
+        self.set_tray(self.cb_tray.isChecked())
+        self.sync_checks()
+        # Wurde das AppImage verschoben, die vorhandenen Eintraege auf den neuen Pfad aktualisieren
+        try:
+            if desktop_enabled(AUTOSTART_FILE):
+                write_desktop_file(AUTOSTART_FILE, ["--tray"], True)
+            if os.path.exists(MENU_FILE):
+                write_desktop_file(MENU_FILE, [], False)
+        except OSError:
+            pass
+
+    def tray_active(self):
+        return bool(self.tray) and self.tray.isVisible()
+
+    def sync_checks(self):
+        auto = desktop_enabled(AUTOSTART_FILE)
+        for w, val in ((self.cb_auto, auto), (self.act_auto, auto), (self.cb_menu, os.path.exists(MENU_FILE))):
+            if w is not None and w.isChecked() != val:
+                w.blockSignals(True)
+                w.setChecked(val)
+                w.blockSignals(False)
+        if self.auto_page.loaded:
+            self.auto_page.load()
+
+    def set_tray(self, on):
+        if not self.tray:
+            return
+        self.settings.setValue("tray", bool(on))
+        self.tray.setVisible(bool(on))
+
+    def set_autostart(self, on):
+        try:
+            if on:
+                write_desktop_file(AUTOSTART_FILE, ["--tray"], True)
+            elif os.path.exists(AUTOSTART_FILE):
+                os.remove(AUTOSTART_FILE)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "Autostart", "Änderung fehlgeschlagen:\n%s" % exc)
+        self.sync_checks()
+
+    def set_menu_entry(self, on):
+        try:
+            if on:
+                write_desktop_file(MENU_FILE, [], False)
+            elif os.path.exists(MENU_FILE):
+                os.remove(MENU_FILE)
+            if shutil.which("update-desktop-database"):
+                subprocess.Popen(["update-desktop-database", os.path.dirname(MENU_FILE)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "Anwendungsmenü", "Änderung fehlgeschlagen:\n%s" % exc)
+        self.sync_checks()
+
+    def tray_clicked(self, reason):
+        if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
+            if self.isVisible() and not self.isMinimized():
+                self.hide_to_tray()
+            else:
+                self.show_window()
+
+    def show_window(self, page=None):
+        self.worker.procs_enabled = True
+        if page is not None:
+            self.show_page(page)
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        QtCore.QTimer.singleShot(50, self.tick)
+
+    def hide_to_tray(self):
+        self.hide()
+        self.worker.procs_enabled = False
+        if not self.settings.value("tray_hint_shown", False, type=bool):
+            self.settings.setValue("tray_hint_shown", True)
+            self.tray.showMessage("Pulse läuft weiter", "Klick auf das Symbol öffnet Pulse wieder. "
+                                  "Beenden über das Rechtsklick-Menü.", make_tray_icon(self.cpu_hist), 6000)
+
+    def quit_app(self):
+        self.quitting = True
+        self.worker.stop()
+        if self.tray:
+            self.tray.hide()
+        QtWidgets.QApplication.quit()
+
+    def update_tray(self, ctx):
+        self.cpu_hist.append(ctx["cpu"])
+        if not self.tray_active():
+            return
+        self.tray.setIcon(make_tray_icon(self.cpu_hist))
+        tip = "Pulse  ·  CPU %s  ·  RAM %s" % (fmt_pct(ctx["cpu"]), fmt_pct(ctx["mem"]))
+        if ctx.get("gpus"):
+            tip += "  ·  GPU %s" % fmt_pct(ctx["gpus"][0]["util"])
+        self.tray.setToolTip(tip)
 
     def show_page(self, n):
         self.group.button(n).setChecked(True)
@@ -1300,6 +1619,9 @@ class MainWindow(QtWidgets.QMainWindow):
         with self.worker.lock:
             seq, snap, ctx["gpus"] = self.worker.seq, self.worker.latest, self.worker.gpus
         self.perf_page.refresh(ctx)
+        self.update_tray(ctx)
+        if not self.isVisible():
+            return
         if seq != self.seen_seq:
             self.seen_seq = seq
             self.nprocs, self.nthreads = len(snap), sum(r["threads"] for r in snap)
@@ -1311,8 +1633,12 @@ class MainWindow(QtWidgets.QMainWindow):
                                                              socket.gethostname()))
 
     def closeEvent(self, e):
-        self.worker.stop()
+        if not self.quitting and self.tray_active():
+            e.ignore()
+            self.hide_to_tray()
+            return
         e.accept()
+        self.quit_app()
 
 
 def make_icon(size=256):
@@ -1343,16 +1669,49 @@ def make_icon(size=256):
 
 
 def main():
+    start_hidden = "--tray" in sys.argv[1:]
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Pulse")
-    app.setDesktopFileName("pulse-taskmanager")
+    app.setDesktopFileName(APP_ID)
     app.setWindowIcon(QtGui.QIcon(make_icon()))
+    app.setQuitOnLastWindowClosed(False)
+
+    # Nur eine Instanz: laeuft Pulse schon, wird dessen Fenster nach vorne geholt
+    server_name = "%s-%d" % (APP_ID, os.getuid())
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(server_name)
+    if sock.waitForConnected(300):
+        if not start_hidden:
+            sock.write(b"show")
+            sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return 0
+    QtNetwork.QLocalServer.removeServer(server_name)
+    server = QtNetwork.QLocalServer()
+    server.listen(server_name)
+
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
     win = MainWindow()
-    win.show()
-    sys.exit(app.exec())
+
+    def on_connection():
+        conn = server.nextPendingConnection()
+        if conn is None:
+            return
+        conn.waitForReadyRead(300)
+        if bytes(conn.readAll().data()).startswith(b"show"):
+            win.show_window()
+        conn.disconnectFromServer()
+
+    server.newConnection.connect(on_connection)
+    if start_hidden and win.tray_active():
+        win.worker.procs_enabled = False
+    else:
+        win.show()
+    code = app.exec()
+    server.close()
+    return code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

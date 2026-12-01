@@ -17,6 +17,15 @@ Ein grafischer Task-Manager für Linux im Stil des Windows Task-Managers: dunkle
 - Live-Graphen über 60 Sekunden für CPU (gesamt oder pro Kern), Arbeitsspeicher, jeden Datenträger, jede Netzwerkkarte und die GPU (NVIDIA über `nvidia-smi`, AMD über sysfs)
 - Kennzahlen wie Takt, Temperatur, Systemlast, Betriebszeit, Swap, Lese-/Schreibrate, Belegung der Partitionen, IP- und MAC-Adresse
 
+- Neu angesteckte Datenträger (z. B. USB-Sticks) und Netzwerkkarten erscheinen automatisch, abgezogene verschwinden – ohne Neustart
+
+**Tray & Systemintegration**
+- Symbol im Infobereich mit Live-CPU-Verlauf, Tooltip mit CPU/RAM/GPU
+- Linksklick blendet Pulse ein und aus, Rechtsklick-Menü mit Leistung, Prozesse und Beenden
+- Schließen des Fensters lässt Pulse im Tray weiterlaufen (dann ohne Prozessliste, spart CPU)
+- „Bei Anmeldung starten“ startet Pulse unsichtbar im Tray, „Im Anwendungsmenü“ legt einen Startmenü-Eintrag an
+- Nur eine Instanz: Ein erneuter Start holt das laufende Fenster nach vorne
+
 **Dienste & Autostart**
 - systemd-Dienste anzeigen, starten, beenden, neu starten
 - Autostart-Einträge (`~/.config/autostart`, `/etc/xdg/autostart`) aktivieren und deaktivieren
@@ -44,6 +53,12 @@ chmod +x Pulse-Taskmanager-x86_64.AppImage
 
 Benötigt ein 64-Bit-System (x86_64) mit glibc 2.35 oder neuer (z. B. Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch/CachyOS).
 Falls eine FUSE-Fehlermeldung erscheint: `libfuse2` installieren oder mit `--appimage-extract-and-run` starten.
+
+Tipp: Lege das AppImage an einen festen Ort (z. B. `~/Programme/`) und aktiviere dann links unten „Im Anwendungsmenü“ und „Bei Anmeldung starten“. Verschiebst du die Datei später, aktualisiert Pulse die Einträge beim nächsten Start selbst.
+
+Das Tray-Symbol funktioniert direkt unter KDE Plasma, Xfce, Cinnamon, MATE und Co. Unter GNOME wird dafür die Erweiterung „AppIndicator and KStatusNotifierItem Support“ benötigt.
+
+Startoptionen: `--tray` startet Pulse unsichtbar im Infobereich.
 
 ### Direkt aus dem Quelltext
 
